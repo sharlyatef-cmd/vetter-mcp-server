@@ -1,5 +1,5 @@
 from mcp.server.fastmcp import FastMCP
-import os, time, requests
+import os, re, time, requests
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -10,7 +10,6 @@ API_KEY = (os.environ.get("VETTER_API_KEY") or "").strip().strip('"').strip("'")
 CLIENT_ID = (os.environ.get("VETTER_CLIENT_ID") or "").strip().strip('"').strip("'")
 CLIENT_SECRET = (os.environ.get("VETTER_CLIENT_SECRET") or "").strip().strip('"').strip("'")
 SCOPE = (os.environ.get("VETTER_SCOPE") or "APIService").strip()
-TZ = ZoneInfo("America/New_York")
 
 _token = None
 _token_exp = 0
@@ -62,6 +61,40 @@ def api(method, path, **kwargs):
 
 def fail(r):
     return "Request failed (" + str(r.status_code) + "): " + r.text[:400]
+
+
+# --- Clinic time zone -------------------------------------------------------
+# DaySmart reports the clinic time zone in response.meta.timezone (sandbox: America/Los_Angeles).
+# We read it from the API at runtime. VETTER_TIMEZONE is only a fallback when meta has no zone.
+# Fallback default is America/Los_Angeles because DaySmart's docs name it as the API default.
+# PRODUCTION: confirm the live clinic's meta timezone and hours before go-live.
+DEFAULT_TZ_NAME = (os.environ.get("VETTER_TIMEZONE") or "America/Los_Angeles").strip()
+CALLER_TZ = ZoneInfo((os.environ.get("VETTER_CALLER_TIMEZONE") or "America/New_York").strip())
+_tz_cache = {"name": None, "at": 0.0}
+
+
+def set_clinic_tz_from_meta(data):
+    """Remember response.meta.timezone whenever an API list call returns it."""
+    try:
+        name = ((data or {}).get("response") or {}).get("meta", {}).get("timezone")
+        if name:
+            ZoneInfo(name)
+            _tz_cache.update(name=name, at=time.time())
+    except Exception:
+        pass
+
+
+def clinic_tz():
+    if not _tz_cache["name"] or time.time() - _tz_cache["at"] > 3600:
+        try:
+            r = api("GET", "/appointment-providers", params={"page": "1", "perPage": "1"})
+            if r.status_code < 400:
+                set_clinic_tz_from_meta(r.json())
+        except Exception:
+            pass
+        if not _tz_cache["name"]:
+            _tz_cache["at"] = time.time()  # don't hammer the API; retry in an hour
+    return ZoneInfo(_tz_cache["name"] or DEFAULT_TZ_NAME)
 
 
 def unwrap(data):
@@ -130,7 +163,8 @@ def pages(path, params=None):
     return found
 
 
-def parse_iso(value):
+def parse_iso(value, tz=None):
+    """Parse ISO8601. Naive times are taken as clinic-local. Returns an aware datetime in tz (clinic tz by default)."""
     if not value:
         return None
     text = str(value).replace("Z", "+00:00")
@@ -138,34 +172,117 @@ def parse_iso(value):
         dt = datetime.fromisoformat(text)
     except ValueError:
         return None
+    zone = tz or clinic_tz()
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=TZ)
-    return dt.astimezone(TZ)
+        dt = dt.replace(tzinfo=zone)
+    return dt.astimezone(zone)
 
 
 def clock(dt):
-    return dt.strftime("%Y-%m-%d %I:%M %p ET")
+    """Clinic-local time with its zone, plus caller (Eastern) time when the zones differ."""
+    local = dt.strftime("%Y-%m-%d %I:%M %p %Z")
+    other = dt.astimezone(CALLER_TZ)
+    if other.utcoffset() != dt.utcoffset():
+        local += " (" + other.strftime("%I:%M %p %Z") + ")"
+    return local
+
+
+IS_SANDBOX = "sandbox" in DOMAIN.lower()
+PHONE_KEY_HINTS = ("phone", "mobile", "cell", "home", "work", "fax", "alternate", "alt")
+_client_cache = {"at": 0.0, "rows": []}
+
+
+def norm_phone(value):
+    """Reduce any phone value to its last 10 digits (US). Handles +1, 1-, (), dashes,
+    spaces, dots, ints, floats like 8135551234.0 and scientific notation like 8.135551234E9."""
+    if value is None:
+        return ""
+    if isinstance(value, float):
+        value = int(value) if value.is_integer() else value
+    text = str(value).strip()
+    if re.fullmatch(r"[0-9.]+[eE][+]?[0-9]+", text):
+        try:
+            text = str(int(float(text)))
+        except ValueError:
+            pass
+    text = re.sub(r"[.]0+$", "", text)
+    digits = re.sub(r"[^0-9]", "", text)
+    return digits[-10:] if len(digits) >= 10 else digits
+
+
+def phone_values(record):
+    """Every phone-looking value on a client, whatever the key is called
+    (mobile, home, work, fax, phone, alternate...), including contactDetails."""
+    found = []
+    items = [record] + [d for d in (record.get("contactDetails") or []) if isinstance(d, dict)]
+    for item in items:
+        for key, val in item.items():
+            k = str(key).lower()
+            if "country" in k or k.endswith("id") or not isinstance(val, (str, int, float)):
+                continue
+            if any(h in k for h in PHONE_KEY_HINTS):
+                n = norm_phone(val)
+                if len(n) == 10:
+                    found.append((key, n))
+    return found
+
+
+def list_all_clients():
+    """Page through every client; raise on HTTP errors instead of silently stopping."""
+    if time.time() - _client_cache["at"] < 300 and _client_cache["rows"]:
+        return _client_cache["rows"]
+    rows = []
+    for page in range(1, 51):
+        r = api("GET", "/clients", params={"page": str(page), "perPage": "200"})
+        if r.status_code >= 400:
+            raise RuntimeError("client list page " + str(page) + " failed: " + fail(r))
+        batch = as_list(r.json())
+        rows.extend(batch)
+        if len(batch) < 200:
+            break
+    _client_cache.update(at=time.time(), rows=rows)
+    return rows
+
+
+def format_clients(items, want):
+    lines = []
+    for c in items:
+        pets = ", ".join(p.get("name", "?") + " id " + str(p.get("id", "?")) for p in c.get("patients", []) or [])
+        via = ", ".join(sorted({k for k, n in phone_values(c) if n == want}))
+        lines.append(
+            "Client: " + str(c.get("firstName", "")) + " " + str(c.get("lastName", ""))
+            + " | id: " + str(c.get("id"))
+            + " | matched on: " + (via or "?")
+            + " | pets: " + (pets or "none listed")
+        )
+    return "\n".join(lines)
 
 
 @mcp.tool()
 def find_client(phone: str) -> str:
-    """Find a client by phone number. Returns client id, name, and pets."""
-    digits = "".join(ch for ch in phone if ch.isdigit())
-    r = api("GET", "/clients", params={"phone": digits or phone, "page": "1", "perPage": "20"})
-    if r.status_code >= 400:
-        return fail(r)
-    items = as_list(r.json())
-    if not items:
-        return "No client found with that phone number."
-    lines = []
-    for c in items:
-        pets = ", ".join(p.get("name", "?") + " id " + str(p.get("id", "?")) for p in c.get("patients", []) or [])
-        lines.append(
-            "Client: " + str(c.get("firstName", "")) + " " + str(c.get("lastName", ""))
-            + " | id: " + str(c.get("id"))
-            + " | pets: " + (pets or "none listed")
-        )
-    return "\n".join(lines)
+    """Find a client by phone number (any format, with or without +1). Matches the last
+    10 digits against every phone field (mobile, home, work, other contact numbers).
+    Returns client id, name, matched field, and pets. A reply starting with LOOKUP_ERROR
+    means the search itself failed: do NOT tell the caller they are not on file."""
+    want = norm_phone(phone)
+    if len(want) != 10:
+        return "Need a full 10-digit US phone number; got " + str(len(want)) + " digits. Ask the caller to repeat it."
+    env = "SANDBOX clinic" if IS_SANDBOX else "live clinic"
+    try:
+        # Fast path: documented where filter on the mobile column, verified locally.
+        quick = []
+        r = api("GET", "/clients", params={"where": "mobile,=," + want, "page": "1", "perPage": "200"})
+        if r.status_code < 400:
+            quick = [c for c in as_list(r.json()) if any(n == want for _, n in phone_values(c))]
+        if quick:
+            return format_clients(quick, want)
+        # Full scan: every client, every phone field, normalized.
+        matches = [c for c in list_all_clients() if any(n == want for _, n in phone_values(c))]
+    except Exception as exc:
+        return "LOOKUP_ERROR (" + env + "): " + type(exc).__name__ + ": " + str(exc)[:300]
+    if not matches:
+        return "No client found with a phone ending " + want[-4:] + " in the " + env + "."
+    return format_clients(matches, want)
 
 
 @mcp.tool()
@@ -219,15 +336,151 @@ def create_patient(client_id: str, name: str, species: str, sex: str = "Unknown"
     return "Created pet " + name + " | id: " + patient_id + " | owner: " + client_id
 
 
+# --- Providers ----------------------------------------------------------------
+# PROVEN in the DaySmart sandbox on Dec 1 2026: POST /appointments needs provider{id} = the
+# STAFF id (appointment-providers.actorId == /staffs id). Sending the appointment-providers
+# column id saves the appointment with provider null: Assign To stays blank and it never
+# shows on the schedule column. Flat "provider.id" behaves the same (also dropped).
+_prov_cache = {"at": 0.0, "rows": []}
+
+
+def provider_rows():
+    if time.time() - _prov_cache["at"] < 300 and _prov_cache["rows"]:
+        return _prov_cache["rows"]
+    r = api("GET", "/appointment-providers", params={"page": "1", "perPage": "200"})
+    if r.status_code >= 400:
+        raise RuntimeError("provider list failed: " + fail(r))
+    data = r.json()
+    set_clinic_tz_from_meta(data)
+    rows = [p for p in as_list(data) if p.get("isActive", True)]
+    _prov_cache.update(at=time.time(), rows=rows)
+    return rows
+
+
+def provider_name(p):
+    p = p or {}
+    full = (str(p.get("firstName") or "") + " " + str(p.get("lastName") or "")).strip()
+    return full or str(p.get("displayName") or p.get("label") or p.get("name") or "").strip()
+
+
+def resolve_staff_id(provider_id):
+    """Return (staff_id, column_row, error). Accepts the staff id (preferred) or the
+    appointment-providers column id (resolved to its actorId). Blank -> the only staff provider."""
+    want = (provider_id or "").strip()
+    rows = provider_rows()
+    staff_rows = [p for p in rows if p.get("actorId")]
+    if not want:
+        if len(staff_rows) == 1:
+            return str(staff_rows[0]["actorId"]), staff_rows[0], None
+        return None, None, "provider_id is required: more than one provider. Call list_providers and use a provider_id."
+    for p in rows:
+        if str(p.get("actorId") or "") == want:
+            return want, p, None
+    for p in rows:
+        if str(p.get("id") or "") == want:
+            if not p.get("actorId"):
+                return None, p, "Schedule column '" + provider_name(p) + "' is not tied to a staff member, so DaySmart cannot assign it. Pick a staff provider from list_providers."
+            return str(p["actorId"]), p, None
+    return None, None, "Unknown provider_id " + want + ". Call list_providers and use the provider_id it gives."
+
+
+# --- Hours --------------------------------------------------------------------
+# DaySmart's API exposes provider hours (appointment-providers.operating_hours, minutes from
+# midnight, day 0 = Sunday) but no clinic-hours endpoint. When operating_hours is empty the
+# provider follows clinic hours, which we take from VETTER_CLINIC_HOURS.
+# Format: "08:00-18:00" (every day) or per day "sun=closed;mon=08:00-18:00;tue=08:00-12:00,13:00-18:00".
+# Default 08:00-18:00 every day matches the sandbox (Settings > Clinic Hours, checked Dec 1 2026).
+# PRODUCTION: set the real clinic hours before go-live.
+DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+
+
+def _mins(text):
+    h, m = text.strip().split(":")
+    return int(h) * 60 + int(m)
+
+
+def clinic_hours():
+    spec = (os.environ.get("VETTER_CLINIC_HOURS") or "08:00-18:00").strip()
+    out = {d: [] for d in range(7)}
+
+    def ranges(txt):
+        txt = txt.strip().lower()
+        if txt in ("", "closed", "off"):
+            return []
+        return [(_mins(a), _mins(b)) for a, b in (seg.split("-") for seg in txt.split(","))]
+
+    if "=" not in spec:
+        rr = ranges(spec)
+        return {d: list(rr) for d in range(7)}
+    for part in spec.split(";"):
+        if "=" in part:
+            day, val = part.split("=", 1)
+            day = day.strip().lower()[:3]
+            if day in DAYS:
+                out[DAYS.index(day)] = ranges(val)
+    return out
+
+
+def provider_hours(column_row, day_index):
+    """List of (start_min, end_min) the provider works on day_index (0 = Sunday), clinic-local."""
+    oh = (column_row or {}).get("operating_hours") or []
+    if not oh:
+        return clinic_hours()[day_index]
+    for d in oh:
+        if int(d.get("day", -1)) == day_index:
+            if d.get("isactive") is False:
+                return []
+            return [(int(h["start"]), int(h["end"])) for h in (d.get("hours") or []) if h.get("isactive", True)]
+    return []
+
+
+def inside_hours(begin, finish, column_row):
+    """True when [begin, finish) (clinic-local, same day) sits inside one working range."""
+    if begin.date() != finish.date() and not (finish.hour == 0 and finish.minute == 0):
+        return False
+    day_index = (begin.weekday() + 1) % 7
+    a = begin.hour * 60 + begin.minute
+    b = (finish.hour * 60 + finish.minute) or 24 * 60
+    return any(s <= a and b <= e for s, e in provider_hours(column_row, day_index))
+
+
+def fmt_hours(column_row, day_index):
+    rr = provider_hours(column_row, day_index)
+    if not rr:
+        return "closed"
+    f = lambda m: datetime(2000, 1, 1, m // 60 % 24, m % 60).strftime("%I:%M %p").lstrip("0")
+    return ", ".join(f(s) + "-" + f(e) for s, e in rr)
+
+
+def hours_problem(begin, finish, column_row):
+    if inside_hours(begin, finish, column_row):
+        return None
+    day_index = (begin.weekday() + 1) % 7
+    return ("OUTSIDE_HOURS: " + clock(begin) + " to " + clock(finish) + " is outside "
+            + (provider_name(column_row) or "the provider") + "'s hours that day (" + fmt_hours(column_row, day_index)
+            + ", " + str(clinic_tz()) + "). Run check_open_slots and offer one of those times.")
+
+
 @mcp.tool()
 def list_providers() -> str:
-    """List appointment providers and their ids."""
-    rows = pages("/appointment-providers")
+    """List providers. Use the provider_id shown here when booking (it is the staff id DaySmart needs)."""
+    try:
+        rows = provider_rows()
+    except Exception as exc:
+        return "LOOKUP_ERROR: " + str(exc)[:300]
     if not rows:
         return "No providers found."
+    tz = clinic_tz()
+    today = (datetime.now(tz).weekday() + 1) % 7
     lines = []
     for p in rows:
-        lines.append(str(p.get("firstName", "")) + " " + str(p.get("lastName", label_of(p))) + " | id: " + str(p.get("id")))
+        name = provider_name(p) or "(unnamed column)"
+        if p.get("actorId"):
+            source = "own hours" if p.get("operating_hours") else "clinic hours"
+            lines.append(name + " | provider_id: " + str(p["actorId"])
+                         + " | today: " + fmt_hours(p, today) + " " + str(tz) + " (" + source + ")")
+        else:
+            lines.append(name + " | not bookable through the API (schedule column not tied to staff) | column id: " + str(p.get("id")))
     return "\n".join(lines)
 
 
@@ -240,80 +493,127 @@ def list_appointment_types() -> str:
     return "\n".join(label_of(t) + " | id: " + str(t.get("id")) for t in rows)
 
 
+def census(start, end):
+    r = api("GET", "/census", params={"start": start.isoformat(), "end": end.isoformat(), "page": "1", "perPage": "200"})
+    if r.status_code >= 400:
+        raise RuntimeError(fail(r))
+    data = r.json()
+    set_clinic_tz_from_meta(data)
+    return as_list(data)
+
+
 @mcp.tool()
 def list_appointments(client_id: str) -> str:
-    """List upcoming appointments for a client id. Includes appointment id, time, pet, and status."""
-    start = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
-    end = start + timedelta(days=45)
-    r = api("GET", "/census", params={
-        "start": start.isoformat(),
-        "end": end.isoformat(),
-        "page": "1",
-        "perPage": "200",
-    })
-    if r.status_code >= 400:
-        return fail(r)
+    """List upcoming appointments for a client id. Includes appointment id, time, pet, status and provider."""
+    tz = clinic_tz()
+    start = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+    try:
+        rows = census(start, start + timedelta(days=45))
+    except Exception as exc:
+        return "LOOKUP_ERROR: " + str(exc)[:300]
     lines = []
-    for a in as_list(r.json()):
-        owner = a.get("client") or {}
-        if str(owner.get("id")) != str(client_id):
+    for a in rows:
+        if str((a.get("client") or {}).get("id")) != str(client_id):
             continue
         if str(a.get("status", "")).lower() == "cancelled":
             continue
-        begin = parse_iso(a.get("start"))
-        finish = parse_iso(a.get("end"))
+        begin, finish = parse_iso(a.get("start")), parse_iso(a.get("end"))
         pet = (a.get("patient") or {}).get("name", "?")
-        who = (a.get("provider") or {}).get("firstName", "")
-        when = clock(begin) if begin else str(a.get("start"))
-        until = clock(finish) if finish else str(a.get("end"))
-        lines.append("id: " + str(a.get("id")) + " | " + when + " to " + until + " | pet: " + str(pet) + " | status: " + str(a.get("status")) + " | provider: " + str(who))
+        who = provider_name(a.get("provider")) or "UNASSIGNED (not on the schedule)"
+        lines.append("id: " + str(a.get("id")) + " | " + (clock(begin) if begin else str(a.get("start")))
+                     + " to " + (clock(finish) if finish else str(a.get("end")))
+                     + " | pet: " + str(pet) + " | status: " + str(a.get("status")) + " | provider: " + who)
     if not lines:
         return "No upcoming appointments for that client."
     return "\n".join(lines[:15])
 
 
+def block_offs(start, end):
+    """Clinic block-offs in the window. Errors are swallowed (DaySmart still rejects bookings in them)."""
+    try:
+        r = api("GET", "/clinic-hours/block-offs", params={"start": start.isoformat(), "end": end.isoformat()})
+        if r.status_code >= 400:
+            return []
+        out = []
+        for b in as_list(r.json()):
+            s, e = parse_iso(b.get("start")), parse_iso(b.get("end"))
+            if s and e:
+                out.append((s, e))
+        return out
+    except Exception:
+        return []
+
+
 @mcp.tool()
-def check_open_slots(date: str, provider_id: str = "") -> str:
-    """Open house-call windows for a date (YYYY-MM-DD), 9 AM to 5 PM Eastern, skipping times already booked."""
+def check_open_slots(date: str, provider_id: str = "", slot_minutes: int = 60) -> str:
+    """Open appointment windows for a date (YYYY-MM-DD) inside the provider's working hours, in the
+    clinic's time zone, skipping booked times and clinic block-offs. Pass the provider_id from list_providers."""
+    tz = clinic_tz()
+    try:
+        staff_id, column, err = resolve_staff_id(provider_id)
+    except Exception as exc:
+        return "LOOKUP_ERROR: " + str(exc)[:300]
+    if err:
+        return err
     day = datetime.strptime(date, "%Y-%m-%d")
-    start = datetime(day.year, day.month, day.day, 0, 0, tzinfo=TZ)
+    start = datetime(day.year, day.month, day.day, 0, 0, tzinfo=tz)
     end = start + timedelta(days=1)
-    r = api("GET", "/census", params={"start": start.isoformat(), "end": end.isoformat(), "page": "1", "perPage": "200"})
-    if r.status_code >= 400:
-        return fail(r)
-    busy = []
-    for a in as_list(r.json()):
+    try:
+        rows = census(start, end)
+    except Exception as exc:
+        return "LOOKUP_ERROR: " + str(exc)[:300]
+    busy = block_offs(start, end)
+    for a in rows:
         if str(a.get("status", "")).lower() == "cancelled":
             continue
-        if provider_id and str((a.get("provider") or {}).get("id")) != str(provider_id):
+        # census provider.id is the STAFF id; null means unassigned (not on any column).
+        if str((a.get("provider") or {}).get("id")) != str(staff_id):
             continue
-        begin = parse_iso(a.get("start"))
-        finish = parse_iso(a.get("end"))
-        if begin and finish:
-            busy.append((begin, finish))
+        b, f = parse_iso(a.get("start")), parse_iso(a.get("end"))
+        if b and f:
+            busy.append((b, f))
+    step = timedelta(minutes=max(5, int(slot_minutes or 60)))
+    now = datetime.now(tz)
     lines = []
-    slot = datetime(day.year, day.month, day.day, 9, 0, tzinfo=TZ)
-    last = datetime(day.year, day.month, day.day, 17, 0, tzinfo=TZ)
-    while slot < last:
-        nxt = slot + timedelta(hours=1)
-        taken = any(slot < b and nxt > a for a, b in busy)
-        if not taken:
-            lines.append(clock(slot) + " to " + clock(nxt) + " | start: " + slot.isoformat() + " | end: " + nxt.isoformat())
-        slot = nxt
+    for s_min, e_min in provider_hours(column, (start.weekday() + 1) % 7):
+        slot = start + timedelta(minutes=s_min)
+        stop = start + timedelta(minutes=e_min)
+        while slot + step <= stop:
+            nxt = slot + step
+            if slot > now and not any(slot < bb and nxt > aa for aa, bb in busy):
+                lines.append(clock(slot) + " to " + clock(nxt) + " | start: " + slot.isoformat() + " | end: " + nxt.isoformat())
+            slot = nxt
     if not lines:
-        return "No open hour between 9 AM and 5 PM ET on " + date + "."
+        return "No open time on " + date + " for " + (provider_name(column) or "that provider") + " (" + fmt_hours(column, (start.weekday() + 1) % 7) + ", " + str(tz) + ")."
     return "\n".join(lines)
+
+
+def assigned_to(made, staff_id):
+    return str(((made or {}).get("provider") or {}).get("id") or "") == str(staff_id)
 
 
 @mcp.tool()
 def book_appointment(client_id: str, patient_id: str, start: str, end: str, provider_id: str, appointment_type_id: str, reason: str = "Home visit", location: str = "At client") -> str:
-    """Book an appointment. start and end must be ISO8601. location At client for house calls."""
+    """Book an appointment. start and end must be ISO8601 (use the start/end from check_open_slots).
+    provider_id is the one from list_providers. location "At client" for house calls."""
+    try:
+        staff_id, column, err = resolve_staff_id(provider_id)
+    except Exception as exc:
+        return "LOOKUP_ERROR: " + str(exc)[:300]
+    if err:
+        return err
+    begin, finish = parse_iso(start), parse_iso(end)
+    if not begin or not finish or finish <= begin:
+        return "Bad start/end. Use the ISO start and end from check_open_slots."
+    problem = hours_problem(begin, finish, column)
+    if problem:
+        return problem
     body = {
         "reason": reason,
-        "start": start,
-        "end": end,
+        "start": begin.isoformat(),
+        "end": finish.isoformat(),
         "appointmentType": {"id": appointment_type_id},
-        "provider": {"id": provider_id},
+        "provider": {"id": staff_id},
         "client": {"id": client_id},
         "patient": {"id": patient_id},
         "location": location,
@@ -322,22 +622,39 @@ def book_appointment(client_id: str, patient_id: str, start: str, end: str, prov
     if r.status_code >= 400:
         return fail(r)
     made = one(r.json())
-    return "Booked. Appointment id: " + str(made.get("id")) + " | " + str(made.get("start"))
+    if not assigned_to(made, staff_id):
+        return ("BOOKING_UNASSIGNED: DaySmart saved appointment " + str(made.get("id"))
+                + " but did not assign it to a provider, so it is NOT on the schedule. Do not tell the caller it is booked; "
+                + "tell them the clinic will confirm, and flag it for staff.")
+    return ("Booked. Appointment id: " + str(made.get("id")) + " | " + clock(parse_iso(made.get("start")))
+            + " | provider: " + (provider_name(made.get("provider")) or provider_name(column)))
 
 
 @mcp.tool()
-def reschedule_appointment(appointment_id: str, start: str, end: str) -> str:
-    """Move an existing appointment. start and end must be ISO8601."""
+def reschedule_appointment(appointment_id: str, start: str, end: str, provider_id: str = "") -> str:
+    """Move an existing appointment. start and end must be ISO8601. Keeps the current provider unless provider_id is given."""
     current = api("GET", "/appointments/" + appointment_id)
     if current.status_code >= 400:
         return fail(current)
     appt = one(current.json())
+    try:
+        staff_id, column, err = resolve_staff_id(provider_id or str((appt.get("provider") or {}).get("id") or ""))
+    except Exception as exc:
+        return "LOOKUP_ERROR: " + str(exc)[:300]
+    if err:
+        return err
+    begin, finish = parse_iso(start), parse_iso(end)
+    if not begin or not finish or finish <= begin:
+        return "Bad start/end. Use the ISO start and end from check_open_slots."
+    problem = hours_problem(begin, finish, column)
+    if problem:
+        return problem
     body = {
         "reason": appt.get("reason") or "Home visit",
-        "start": start,
-        "end": end,
+        "start": begin.isoformat(),
+        "end": finish.isoformat(),
         "appointmentType": {"id": (appt.get("appointmentType") or {}).get("id")},
-        "provider": {"id": (appt.get("provider") or {}).get("id")},
+        "provider": {"id": staff_id},
         "location": appt.get("location") or "At client",
     }
     if (appt.get("client") or {}).get("id"):
@@ -347,7 +664,10 @@ def reschedule_appointment(appointment_id: str, start: str, end: str) -> str:
     r = api("PUT", "/appointments/" + appointment_id, json=body)
     if r.status_code >= 400:
         return fail(r)
-    return "Rescheduled appointment " + appointment_id + " to " + start
+    made = one(r.json())
+    if made and made.get("id") and not assigned_to(made, staff_id):
+        return "BOOKING_UNASSIGNED: appointment " + appointment_id + " moved but DaySmart left it unassigned, so it is not on the schedule. Flag it for staff."
+    return "Rescheduled appointment " + appointment_id + " to " + clock(begin)
 
 
 @mcp.tool()
