@@ -567,7 +567,10 @@ def check_open_slots(date: str, provider_id: str = "", slot_minutes: int = 60) -
         if str(a.get("status", "")).lower() == "cancelled":
             continue
         # census provider.id is the STAFF id; null means unassigned (not on any column).
-        if str((a.get("provider") or {}).get("id")) != str(staff_id):
+        # Unassigned appointments still hold the time, so count them busy too.
+        # Skip only appointments assigned to a different staff member.
+        pid = str((a.get("provider") or {}).get("id") or "").strip()
+        if pid and pid != str(staff_id):
             continue
         b, f = parse_iso(a.get("start")), parse_iso(a.get("end"))
         if b and f:
