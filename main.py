@@ -805,11 +805,11 @@ def log_callback(caller_name: str, phone: str, reason: str, callback_phone: str 
                 made = create_client(first, last, digits)
                 m = re.search(r"id: (\S+)", made)
                 if not made.startswith("Created client") or not m:
-                    return "CALLBACK_NOT_SAVED: " + made[:300] + " Tell the caller the office will still call them back."
+                    return "CALLBACK_NOT_SAVED: " + made[:300] + " Tell the caller a member of our team will call them back."
                 cid = m.group(1)
         r = add_note(cid, text, patient_id.strip())
         if r.status_code >= 400:
-            return "CALLBACK_NOT_SAVED: " + fail(r) + " Tell the caller the office will still call them back."
+            return "CALLBACK_NOT_SAVED: " + fail(r) + " Tell the caller a member of our team will call them back."
         return "Callback logged" + (" (URGENT)" if urgent else "") + " | client id: " + cid + " | note id: " + str(one(r.json()).get("id"))
     except Exception as exc:
         # Credentials are read at import. A missing one used to surface as
@@ -824,7 +824,7 @@ def log_callback(caller_name: str, phone: str, reason: str, callback_phone: str 
         if missing:
             return ("CALLBACK_NOT_SAVED: Vetter is not configured (missing "
                     + ", ".join(missing)
-                    + "). Tell the caller the office will still call them back.")
+                    + "). Tell the caller a member of our team will call them back.")
         return "CALLBACK_NOT_SAVED: " + type(exc).__name__ + ": " + str(exc)[:200]
 
 
