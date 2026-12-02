@@ -16,6 +16,8 @@ ET = ZoneInfo("America/New_York")
 FIXED = datetime(2026, 12, 2, 15, 5, tzinfo=ET)
 PHONE = "(813) 555-0199"
 DIGITS = "8135550199"
+# Leading apostrophe forces text under USER_ENTERED. Sheets stores "+18135550199".
+CONTACT_ID = "'+1" + DIGITS
 TELL = "Tell the caller a member of our team will call them back."
 DEFAULT_SHEET = "1PEYTvnGEOWlz2OrJHVhFMksbNbm-d2lFe1S00LYa0fE"
 
@@ -42,7 +44,7 @@ class FakeSession:
 
 def _row():
     return [
-        DIGITS,
+        CONTACT_ID,
         "Sam Rivera",
         "2026-12-02 3:05 PM",
         "Phone (AI receptionist)",
@@ -85,12 +87,16 @@ class LogNonClientTests(unittest.TestCase):
         self.assertEqual(call["json"]["values"], [_row()])
         # Formula columns are JSON null, not "" ("" would block ARRAYFORMULA).
         sent = call["json"]["values"][0]
+        self.assertEqual(sent[0], "'+18135550199")
+        self.assertTrue(sent[0].endswith(DIGITS))
         self.assertIsNone(sent[8])
         self.assertIsNone(sent[12])
         self.assertEqual(sent[5], "")
         log = buf.getvalue()
         self.assertIn("phone ending 0199", log)
         self.assertNotIn(DIGITS, log)
+        self.assertNotIn(CONTACT_ID, log)
+        self.assertNotIn("+18135550199", log)
         self.assertNotIn("813555", log)
 
     def test_default_sheet_id_and_summary_without_pet(self):
@@ -103,6 +109,7 @@ class LogNonClientTests(unittest.TestCase):
         self.assertEqual(result, "NONCLIENT_SAVED Contacts!A7:M7")
         call = session.calls[0]
         self.assertIn("/spreadsheets/" + DEFAULT_SHEET + "/values/", call["url"])
+        self.assertEqual(call["json"]["values"][0][0], CONTACT_ID)
         self.assertEqual(call["json"]["values"][0][4], "Asked about cost")
         self.assertNotIn("pet:", call["json"]["values"][0][4])
 
