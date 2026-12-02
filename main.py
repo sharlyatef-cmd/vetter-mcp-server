@@ -871,10 +871,20 @@ def nonclient_sheet_id():
     return (os.environ.get("NONCLIENT_SHEET_ID") or DEFAULT_NONCLIENT_SHEET_ID).strip()
 
 
+def nonclient_contact_id(phone):
+    """Contact ID as +1 plus the 10-digit phone, matching existing sheet rows.
+
+    values.append uses USER_ENTERED, which would read a bare "+1813..." as a
+    number and drop the plus. A leading apostrophe is the Sheets text marker:
+    it is not stored, and the cell value is the +1 id the count formulas match.
+    """
+    return "'+1" + norm_phone(phone)
+
+
 def build_nonclient_row(caller_name, phone, reason, summary="", area_city="", pet_name="", when=None):
     when = when or now_et()
     return [
-        norm_phone(phone),
+        nonclient_contact_id(phone),
         (caller_name or "").strip(),
         format_et(when.astimezone(_ET)),
         "Phone (AI receptionist)",
@@ -956,9 +966,11 @@ def log_non_client(caller_name: str, phone: str, reason: str, summary: str = "",
     Use when find_client finds nobody and the call ends without a booking
     (out of area, question only, hung up mid-schedule, and similar). Do not use
     it for an existing client; use log_callback for those. phone may be any
-    format and is stored as a 10-digit Contact ID. If pet_name is given it is
-    added to the summary. A reply starting NONCLIENT_NOT_SAVED means the sheet
-    was not updated: still tell the caller a member of our team will call them back.
+    format and is stored as +1 plus the 10-digit number, matching existing
+    Contact IDs so the sheet's count formulas group repeat callers. If pet_name
+    is given it is added to the summary. A reply starting NONCLIENT_NOT_SAVED
+    means the sheet was not updated: still tell the caller a member of our team
+    will call them back.
     A reply starting NONCLIENT_SAVED means the row was appended."""
     digits = ""
     try:
