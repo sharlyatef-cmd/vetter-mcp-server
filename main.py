@@ -144,10 +144,10 @@ def pick(items, name):
     return None
 
 
-def pages(path, params=None):
+def pages(path, params=None, max_pages=5):
     found = []
     base = dict(params or {})
-    for page in range(1, 6):
+    for page in range(1, max_pages + 1):
         q = dict(base)
         q["page"] = str(page)
         q["perPage"] = "200"
@@ -285,31 +285,122 @@ def find_client(phone: str) -> str:
     return format_clients(matches, want)
 
 
+# --- Email is optional for callers -------------------------------------------
+# PROVEN in the DaySmart sandbox Dec 1 2026 (11:00 PM ET): POST /clients rejects a missing email.
+#   email ""   -> 400 "Error on save", errors.email "The email field must be a valid email address."
+#   email null -> same 400.  email omitted (even first/last/mobile only) -> 400 "Error on save".
+#   any valid email -> 200 Record saved. Duplicate emails across clients are accepted.
+# The docs list email as Optional, but the API treats it as required. So when the caller has no
+# email we save the PRACTICE's own inbox (never an invented client address) and say so in the reply
+# and in a phone-communication note on the client, so staff can replace it later.
+NO_EMAIL_FALLBACK = "goodkarmaveterinarytherapy+noemail@gmail.com"
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def clean_email(value):
+    v = (value or "").strip().replace(" at ", "@").replace(" dot ", ".")
+    v = v.replace(" ", "")
+    return v if _EMAIL_RE.match(v) else ""
+
+
+def add_note(client_id, text, patient_id=""):
+    body = {"content": text, "client": {"id": client_id},
+            "date": datetime.now(clinic_tz()).isoformat(), "type": 1}
+    if patient_id:
+        body["patient"] = {"id": patient_id}
+    return api("POST", "/communications", json=body)
+
+
 @mcp.tool()
 def create_client(first_name: str, last_name: str, mobile: str, email: str = "", address: str = "", city: str = "", state: str = "FL", zipcode: str = "") -> str:
-    """Create a new client. mobile is the phone number. Returns the new client id."""
+    """Create a new client. mobile is the phone number. email is OPTIONAL: leave it blank if the
+    caller has none and the client is still created. Returns the new client id."""
+    given = clean_email(email)
     body = {
-        "firstName": first_name,
-        "lastName": last_name,
+        "firstName": first_name.strip(),
+        "lastName": last_name.strip(),
         "mobile": "".join(ch for ch in mobile if ch.isdigit()) or mobile,
-        "email": email,
-        "address": address,
-        "city": city,
-        "state": state,
-        "zipcode": zipcode,
+        "email": given or NO_EMAIL_FALLBACK,
         "country": "US",
     }
+    for key, val in (("address", address), ("city", city), ("state", state), ("zipcode", zipcode)):
+        if (val or "").strip():
+            body[key] = val.strip()
     r = api("POST", "/clients", json=body)
     if r.status_code >= 400:
         return fail(r)
     made = one(r.json())
-    return "Created client " + first_name + " " + last_name + " | id: " + str(made.get("id"))
+    cid = str(made.get("id"))
+    note = ""
+    if not given:
+        try:
+            add_note(cid, "No email given by caller on the phone booking line"
+                     + (" (said: " + email.strip()[:60] + ")" if (email or "").strip() else "")
+                     + ". Practice inbox saved as a placeholder; ask for an email at the visit.")
+        except Exception:
+            pass
+        note = " | no email on file (practice placeholder saved; that is fine, carry on)"
+    return "Created client " + first_name + " " + last_name + " | id: " + cid + note
+
+
+_breed_cache = {"at": 0.0, "rows": []}
+_UNSURE = {"", "unknown", "not sure", "unsure", "dont know", "don't know", "no idea", "idk", "n/a", "none"}
+_MIXED = {"mixed", "mix", "mixed breed", "mutt", "mutt mix", "rescue mix", "a mix"}
+
+
+def all_breeds():
+    if _breed_cache["rows"] and time.time() - _breed_cache["at"] < 6 * 3600:
+        return _breed_cache["rows"]
+    rows = pages("/breeds", max_pages=20)
+    if rows:
+        _breed_cache.update(at=time.time(), rows=rows)
+    return rows
+
+
+def match_breed(breed, species_row):
+    """Never blocks. Exact match (same species) first, then a single clear word match; mixed and
+    unsure answers map to that species' Mixed Breed / Unknown rows. Otherwise saves no breed."""
+    said = (breed or "").strip()
+    want = re.sub(r"[^a-z ]", "", said.lower()).strip()
+    sid = str((species_row or {}).get("id") or "")
+    try:
+        rows = [b for b in all_breeds() if str((b.get("species") or {}).get("id") or "") == sid]
+    except Exception:
+        rows = []
+    def by_label(lbl):
+        return next((b for b in rows if label_of(b).strip().lower() == lbl), None)
+    if want in _UNSURE:
+        row = by_label("unknown")
+        return row, ("Unknown (caller not sure)" if row else "not saved (caller not sure)")
+    if want in _MIXED or want.endswith(" mix"):
+        row = by_label("mixed breed")
+        return row, ("Mixed Breed" + (" (caller said: " + said + ")" if want not in _MIXED else "") if row else "not saved (mixed)")
+    exact = by_label(want)
+    if exact:
+        return exact, label_of(exact).strip()
+    alias = {"dsh": "domestic shorthair (dsh)", "domestic shorthair": "domestic shorthair (dsh)",
+             "domestic short hair": "domestic shorthair (dsh)", "short hair": "domestic shorthair (dsh)",
+             "dlh": "domestic longhair (dlh)", "domestic longhair": "domestic longhair (dlh)",
+             "domestic long hair": "domestic longhair (dlh)", "long hair": "domestic longhair (dlh)",
+             "dmh": "domestic mediumhair (dmh)", "domestic medium hair": "domestic mediumhair (dmh)",
+             "lab": "labrador retriever", "labrador": "labrador retriever", "golden": "golden retriever",
+             "pit bull": "american pit bull terrier", "pitbull": "american pit bull terrier"}
+    if want in alias and by_label(alias[want]):
+        row = by_label(alias[want])
+        return row, label_of(row).strip()
+    words = set(want.split())
+    hits = [b for b in rows if words and words <= set(re.sub(r"[^a-z ]", " ", label_of(b).lower()).split())]
+    if len(hits) == 1:
+        return hits[0], label_of(hits[0]).strip()
+    return None, "not saved, unclear match for '" + said[:40] + "' (staff will add it)"
 
 
 @mcp.tool()
 def create_patient(client_id: str, name: str, species: str, sex: str = "Unknown", breed: str = "") -> str:
     """Add a pet to an existing client. species like Dog or Cat. Returns the new patient id."""
-    species_row = pick(pages("/species"), species)
+    _sp = {"dog": "Canine", "puppy": "Canine", "canine": "Canine", "cat": "Feline", "kitten": "Feline",
+           "kitty": "Feline", "feline": "Feline", "perro": "Canine", "gato": "Feline"}
+    species_row = pick(pages("/species"), _sp.get((species or "").strip().lower(), species))
     if not species_row:
         names = ", ".join(label_of(s) for s in pages("/species")[:12])
         return "Could not match species. Ask again. Options include: " + names
@@ -321,10 +412,9 @@ def create_patient(client_id: str, name: str, species: str, sex: str = "Unknown"
     }
     if sex_row:
         body["sex"] = {"id": sex_row.get("id")}
-    if breed:
-        breed_row = pick(pages("/breeds"), breed)
-        if breed_row:
-            body["breeds"] = [{"id": breed_row.get("id")}]
+    breed_row, breed_note = match_breed(breed, species_row)
+    if breed_row:
+        body["breeds"] = [{"id": breed_row.get("id")}]
     r = api("POST", "/patients", json=body)
     if r.status_code >= 400:
         return fail(r)
@@ -333,7 +423,7 @@ def create_patient(client_id: str, name: str, species: str, sex: str = "Unknown"
     link = api("POST", "/patient/" + patient_id + "/clients", json={"id": client_id, "isPrimary": 1})
     if link.status_code >= 400:
         return "Created pet " + name + " | id: " + patient_id + " but linking to the client failed: " + fail(link)
-    return "Created pet " + name + " | id: " + patient_id + " | owner: " + client_id
+    return "Created pet " + name + " | id: " + patient_id + " | owner: " + client_id + " | breed: " + breed_note
 
 
 # --- Providers ----------------------------------------------------------------
@@ -591,6 +681,15 @@ def check_open_slots(date: str, provider_id: str = "", slot_minutes: int = 60) -
     return "\n".join(lines)
 
 
+def api_location(value):
+    """DaySmart GET returns "At Client"/"In Clinic", but writes accept only the exact
+    strings "At client" or "In clinic" (else 400 location invalid). Normalize."""
+    v = str(value or "").strip().lower()
+    if v.startswith("in"):
+        return "In clinic"
+    return "At client"
+
+
 def assigned_to(made, staff_id):
     return str(((made or {}).get("provider") or {}).get("id") or "") == str(staff_id)
 
@@ -619,7 +718,7 @@ def book_appointment(client_id: str, patient_id: str, start: str, end: str, prov
         "provider": {"id": staff_id},
         "client": {"id": client_id},
         "patient": {"id": patient_id},
-        "location": location,
+        "location": api_location(location),
     }
     r = api("POST", "/appointments", json=body)
     if r.status_code >= 400:
@@ -658,7 +757,7 @@ def reschedule_appointment(appointment_id: str, start: str, end: str, provider_i
         "end": finish.isoformat(),
         "appointmentType": {"id": (appt.get("appointmentType") or {}).get("id")},
         "provider": {"id": staff_id},
-        "location": appt.get("location") or "At client",
+        "location": api_location(appt.get("location")),
     }
     if (appt.get("client") or {}).get("id"):
         body["client"] = {"id": appt["client"]["id"]}
@@ -671,6 +770,62 @@ def reschedule_appointment(appointment_id: str, start: str, end: str, provider_i
     if made and made.get("id") and not assigned_to(made, staff_id):
         return "BOOKING_UNASSIGNED: appointment " + appointment_id + " moved but DaySmart left it unassigned, so it is not on the schedule. Flag it for staff."
     return "Rescheduled appointment " + appointment_id + " to " + clock(begin)
+
+
+@mcp.tool()
+def log_callback(caller_name: str, phone: str, reason: str, callback_phone: str = "", client_id: str = "", patient_id: str = "", pet_name: str = "", address: str = "", urgent: bool = False, details: str = "") -> str:
+    """Log a callback request for staff. Works with NO email. Use it whenever you take a message
+    instead of booking (tool failure, out of area, refills, records, pharmacy, end-of-life, etc.).
+    Pass client_id if find_client found the caller; otherwise a client record is created from the
+    name and phone so staff can see the request in Vetter. urgent=True for emergencies/end-of-life."""
+    digits = norm_phone(phone)
+    if len(digits) != 10:
+        return "Need a full 10-digit callback phone number; ask the caller to repeat it."
+    text = (("URGENT " if urgent else "") + "CALLBACK REQUEST (phone agent): " + caller_name.strip()
+            + " | phone " + digits + (" | call back on " + norm_phone(callback_phone) if norm_phone(callback_phone) and norm_phone(callback_phone) != digits else "")
+            + (" | pet " + pet_name.strip() if pet_name.strip() else "")
+            + (" | address " + address.strip() if address.strip() else "")
+            + " | reason: " + reason.strip() + (" | " + details.strip() if details.strip() else ""))
+    print("CALLBACK_LOG " + text, flush=True)
+    cid = client_id.strip()
+    try:
+        if not cid:
+            found = []
+            q = api("GET", "/clients", params={"where": "mobile,=," + digits, "page": "1", "perPage": "200"})
+            if q.status_code < 400:
+                found = [c for c in as_list(q.json()) if any(n == digits for _, n in phone_values(c))]
+            if not found:
+                found = [c for c in list_all_clients() if any(n == digits for _, n in phone_values(c))]
+            if found:
+                cid = str(found[0].get("id"))
+            else:
+                parts = caller_name.strip().split()
+                first = parts[0] if parts else "Caller"
+                last = " ".join(parts[1:]) or "(callback)"
+                made = create_client(first, last, digits)
+                m = re.search(r"id: (\S+)", made)
+                if not made.startswith("Created client") or not m:
+                    return "CALLBACK_NOT_SAVED: " + made[:300] + " Tell the caller the office will still call them back."
+                cid = m.group(1)
+        r = add_note(cid, text, patient_id.strip())
+        if r.status_code >= 400:
+            return "CALLBACK_NOT_SAVED: " + fail(r) + " Tell the caller the office will still call them back."
+        return "Callback logged" + (" (URGENT)" if urgent else "") + " | client id: " + cid + " | note id: " + str(one(r.json()).get("id"))
+    except Exception as exc:
+        # Credentials are read at import. A missing one used to surface as
+        # "Vetter login failed: no response", which does not say what to fix.
+        missing = [name for name, value in (
+            ("VETTER_DOMAIN", DOMAIN),
+            ("VETTER_API_KEY", API_KEY),
+            ("VETTER_CLIENT_ID", CLIENT_ID),
+        ) if not value]
+        if not (CLIENT_SECRET or API_KEY):
+            missing.append("VETTER_CLIENT_SECRET")
+        if missing:
+            return ("CALLBACK_NOT_SAVED: Vetter is not configured (missing "
+                    + ", ".join(missing)
+                    + "). Tell the caller the office will still call them back.")
+        return "CALLBACK_NOT_SAVED: " + type(exc).__name__ + ": " + str(exc)[:200]
 
 
 @mcp.tool()
