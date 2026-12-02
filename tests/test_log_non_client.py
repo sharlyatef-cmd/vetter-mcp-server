@@ -18,7 +18,7 @@ PHONE = "(813) 555-0199"
 DIGITS = "8135550199"
 # Leading apostrophe forces text under USER_ENTERED. Sheets stores "+18135550199".
 CONTACT_ID = "'+1" + DIGITS
-TELL = "Tell the caller a member of our team will call them back."
+TELL = "Nothing was saved. Call log_callback before promising the caller a call."
 DEFAULT_SHEET = "1PEYTvnGEOWlz2OrJHVhFMksbNbm-d2lFe1S00LYa0fE"
 
 
