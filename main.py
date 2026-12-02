@@ -840,7 +840,7 @@ DEFAULT_NONCLIENT_SHEET_ID = "1PEYTvnGEOWlz2OrJHVhFMksbNbm-d2lFe1S00LYa0fE"
 NONCLIENT_TAB = "Contacts"
 _SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
 _ET = ZoneInfo("America/New_York")
-_NONCLIENT_TELL = "Tell the caller a member of our team will call them back."
+_NONCLIENT_TELL = "Nothing was saved. Call log_callback before promising the caller a call."
 
 
 def _nonclient_not_saved(why):
@@ -969,8 +969,8 @@ def log_non_client(caller_name: str, phone: str, reason: str, summary: str = "",
     format and is stored as +1 plus the 10-digit number, matching existing
     Contact IDs so the sheet's count formulas group repeat callers. If pet_name
     is given it is added to the summary. A reply starting NONCLIENT_NOT_SAVED
-    means the sheet was not updated: still tell the caller a member of our team
-    will call them back.
+    means the sheet was not updated. Call log_callback first and only promise
+    a call after something saved.
     A reply starting NONCLIENT_SAVED means the row was appended."""
     digits = ""
     try:
