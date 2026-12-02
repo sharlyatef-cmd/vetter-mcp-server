@@ -70,8 +70,38 @@ def fail(r):
 # Fallback default is America/Los_Angeles because DaySmart's docs name it as the API default.
 # PRODUCTION: confirm the live clinic's meta timezone and hours before go-live.
 DEFAULT_TZ_NAME = (os.environ.get("VETTER_TIMEZONE") or "America/Los_Angeles").strip()
+# Still read so an existing VETTER_CALLER_TIMEZONE value loads. Caller-facing times use PRACTICE_TZ.
 CALLER_TZ = ZoneInfo((os.environ.get("VETTER_CALLER_TIMEZONE") or "America/New_York").strip())
+# Practice policy is Eastern even when DaySmart reports another zone (sandbox is
+# America/Los_Angeles). Defaults are the policy; no Render env change is required.
+PRACTICE_TZ = ZoneInfo((os.environ.get("PRACTICE_TIMEZONE") or "America/New_York").strip())
+# mon..fri only; weekend closed. Format same as VETTER_CLINIC_HOURS.
+PRACTICE_HOURS_SPEC = (os.environ.get("PRACTICE_HOURS")
+    or "sun=closed;mon=10:00-17:30;tue=10:00-17:30;wed=10:00-17:30;thu=10:00-17:30;fri=10:00-17:30;sat=closed")
+PRACTICE_CLOSED_DATES = {d.strip() for d in (os.environ.get("PRACTICE_CLOSED_DATES") or "").split(",") if d.strip()}
 _tz_cache = {"name": None, "at": 0.0}
+_DOW = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+_MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+_FULL_DAY = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+
+def practice_now():
+    """Current time in the practice zone. Tests patch this."""
+    return datetime.now(PRACTICE_TZ)
+
+
+def _as_bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "y")
+    return bool(value)
+
+
+def _hm(dt):
+    hour = dt.hour % 12 or 12
+    ampm = "AM" if dt.hour < 12 else "PM"
+    return "%d:%02d %s" % (hour, dt.minute, ampm)
 
 
 def set_clinic_tz_from_meta(data):
@@ -180,12 +210,18 @@ def parse_iso(value, tz=None):
 
 
 def clock(dt):
-    """Clinic-local time with its zone, plus caller (Eastern) time when the zones differ."""
-    local = dt.strftime("%Y-%m-%d %I:%M %p %Z")
-    other = dt.astimezone(CALLER_TZ)
-    if other.utcoffset() != dt.utcoffset():
-        local += " (" + other.strftime("%I:%M %p %Z") + ")"
-    return local
+    """Eastern wall time for callers, e.g. 'Thu Dec 3, 11:00 AM Eastern'."""
+    et = dt.astimezone(PRACTICE_TZ)
+    return "%s %s %d, %s Eastern" % (_DOW[et.weekday()], _MON[et.month - 1], et.day, _hm(et))
+
+
+def slot_line(begin, finish):
+    """One open-slot line in Eastern only. Offsets follow PRACTICE_TZ (EST/EDT)."""
+    et = begin.astimezone(PRACTICE_TZ)
+    end = finish.astimezone(PRACTICE_TZ)
+    return ("%s %s %d, %s to %s Eastern | start: %s | end: %s"
+            % (_DOW[et.weekday()], _MON[et.month - 1], et.day, _hm(et), _hm(end),
+               et.isoformat(), end.isoformat()))
 
 
 IS_SANDBOX = "sandbox" in DOMAIN.lower()
@@ -490,8 +526,9 @@ def _mins(text):
     return int(h) * 60 + int(m)
 
 
-def clinic_hours():
-    spec = (os.environ.get("VETTER_CLINIC_HOURS") or "08:00-18:00").strip()
+def parse_hours_spec(spec):
+    """Map a clinic/practice hours string to {day_index: [(start_min, end_min)]}. Day 0 = Sunday."""
+    spec = (spec or "").strip()
     out = {d: [] for d in range(7)}
 
     def ranges(txt):
@@ -510,6 +547,14 @@ def clinic_hours():
             if day in DAYS:
                 out[DAYS.index(day)] = ranges(val)
     return out
+
+
+def clinic_hours():
+    return parse_hours_spec(os.environ.get("VETTER_CLINIC_HOURS") or "08:00-18:00")
+
+
+def practice_hours():
+    return parse_hours_spec(PRACTICE_HOURS_SPEC)
 
 
 def provider_hours(column_row, day_index):
@@ -535,12 +580,111 @@ def inside_hours(begin, finish, column_row):
     return any(s <= a and b <= e for s, e in provider_hours(column_row, day_index))
 
 
+def _fmt_min(m):
+    return _hm(datetime(2000, 1, 1, (m // 60) % 24, m % 60))
+
+
 def fmt_hours(column_row, day_index):
     rr = provider_hours(column_row, day_index)
     if not rr:
         return "closed"
-    f = lambda m: datetime(2000, 1, 1, m // 60 % 24, m % 60).strftime("%I:%M %p").lstrip("0")
-    return ", ".join(f(s) + "-" + f(e) for s, e in rr)
+    return ", ".join(_fmt_min(s) + "-" + _fmt_min(e) for s, e in rr)
+
+
+def practice_hours_label():
+    """Caller-facing practice schedule, e.g. 'Mon-Fri 10:00 AM-5:30 PM Eastern'."""
+    hours = practice_hours()
+    names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    parts = []
+    i = 0
+    while i < 7:
+        rr = [tuple(pair) for pair in hours.get(i, [])]
+        if not rr:
+            i += 1
+            continue
+        j = i
+        while j + 1 < 7 and [tuple(pair) for pair in hours.get(j + 1, [])] == rr:
+            j += 1
+        span = names[i] if i == j else names[i] + "-" + names[j]
+        ranges = ", ".join(_fmt_min(s) + "-" + _fmt_min(e) for s, e in rr)
+        parts.append(span + " " + ranges)
+        i = j + 1
+    if not parts:
+        return "closed Eastern"
+    return "; ".join(parts) + " Eastern"
+
+
+def _day_index(day):
+    return (day.weekday() + 1) % 7
+
+
+def _day_closed(day):
+    """True for weekends, PRACTICE_CLOSED_DATES, and weekdays with no practice hours."""
+    if day.isoformat() in PRACTICE_CLOSED_DATES:
+        return True
+    if day.weekday() >= 5:
+        return True
+    return not practice_hours().get(_day_index(day))
+
+
+def next_open_weekday(after_date):
+    """First open practice day strictly after after_date (skips weekends and closed dates)."""
+    day = after_date + timedelta(days=1)
+    for _ in range(366):
+        if not _day_closed(day):
+            return day
+        day += timedelta(days=1)
+    return day
+
+
+def _offer(after_date):
+    return "Offer a time from check_open_slots for " + next_open_weekday(after_date).isoformat() + "."
+
+
+def _wall(day, minutes):
+    """Practice-zone wall time on day's calendar date. minutes is minutes from midnight."""
+    hour, minute = divmod(int(minutes), 60)
+    return datetime(day.year, day.month, day.day, hour, minute, tzinfo=PRACTICE_TZ)
+
+
+def _inside_practice(begin, finish):
+    """True when [begin, finish) sits inside one Eastern practice range on the same day."""
+    begin = begin.astimezone(PRACTICE_TZ)
+    finish = finish.astimezone(PRACTICE_TZ)
+    if begin.date() != finish.date():
+        return False
+    start_min = begin.hour * 60 + begin.minute
+    end_min = finish.hour * 60 + finish.minute
+    if end_min <= start_min:
+        return False
+    return any(s <= start_min and end_min <= e for s, e in practice_hours().get(_day_index(begin), []))
+
+
+def practice_problem(begin, finish, allow_same_day=False, now=None):
+    """Reason string when [begin, finish) breaks practice rules, else None.
+
+    Same-day is refused unless allow_same_day. Bookings still need 60 minutes' notice,
+    a Mon-Fri (or other open) practice range, and must not fall on PRACTICE_CLOSED_DATES.
+    """
+    begin = begin.astimezone(PRACTICE_TZ)
+    finish = finish.astimezone(PRACTICE_TZ)
+    now = now or practice_now()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=PRACTICE_TZ)
+    now = now.astimezone(PRACTICE_TZ)
+    allow_same_day = _as_bool(allow_same_day)
+    day = begin.date()
+    if day == now.date() and not allow_same_day:
+        return "NO_SAME_DAY: We start with the next weekday. " + _offer(day)
+    if _day_closed(day):
+        return "OUTSIDE_PRACTICE_HOURS: " + _FULL_DAY[day.weekday()] + " is closed. " + _offer(day)
+    if not _inside_practice(begin, finish):
+        return ("OUTSIDE_PRACTICE_HOURS: " + clock(begin) + " to " + clock(finish)
+                + " is outside practice hours (" + practice_hours_label() + "). " + _offer(day))
+    if begin <= now + timedelta(minutes=60):
+        return ("OUTSIDE_PRACTICE_HOURS: " + clock(begin)
+                + " is not at least 60 minutes from now. " + _offer(day))
+    return None
 
 
 def hours_problem(begin, finish, column_row):
@@ -569,7 +713,8 @@ def list_providers() -> str:
         if p.get("actorId"):
             source = "own hours" if p.get("operating_hours") else "clinic hours"
             lines.append(name + " | provider_id: " + str(p["actorId"])
-                         + " | today: " + fmt_hours(p, today) + " " + str(tz) + " (" + source + ")")
+                         + " | today: " + fmt_hours(p, today) + " " + str(tz) + " (" + source + ")"
+                         + " | practice hours: " + practice_hours_label())
         else:
             lines.append(name + " | not bookable through the API (schedule column not tied to staff) | column id: " + str(p.get("id")))
     return "\n".join(lines)
@@ -636,24 +781,39 @@ def block_offs(start, end):
 
 
 @mcp.tool()
-def check_open_slots(date: str, provider_id: str = "", slot_minutes: int = 60) -> str:
-    """Open appointment windows for a date (YYYY-MM-DD) inside the provider's working hours, in the
-    clinic's time zone, skipping booked times and clinic block-offs. Pass the provider_id from list_providers."""
-    tz = clinic_tz()
+def check_open_slots(date: str, provider_id: str = "", slot_minutes: int = 60, allow_same_day: bool = False) -> str:
+    """Open appointment windows for a date (YYYY-MM-DD). Times are Eastern. Default is no same-day; set allow_same_day=true only if the caller asked for today.
+    Skips booked times and clinic block-offs. A window is returned only when it sits inside practice hours
+    and inside the provider's DaySmart hours. Pass the provider_id from list_providers."""
+    allow_same_day = _as_bool(allow_same_day)
     try:
         staff_id, column, err = resolve_staff_id(provider_id)
     except Exception as exc:
         return "LOOKUP_ERROR: " + str(exc)[:300]
     if err:
         return err
-    day = datetime.strptime(date, "%Y-%m-%d")
-    start = datetime(day.year, day.month, day.day, 0, 0, tzinfo=tz)
-    end = start + timedelta(days=1)
     try:
-        rows = census(start, end)
+        year, month, day_n = (int(part) for part in str(date).split("-"))
+        start_et = datetime(year, month, day_n, tzinfo=PRACTICE_TZ)
+    except ValueError:
+        return "Need a date as YYYY-MM-DD."
+    day = start_et.date()
+    today = practice_now().astimezone(PRACTICE_TZ).date()
+    if day < today:
+        return ("PAST_DATE: " + str(date) + " is in the past. Next open weekday: "
+                + next_open_weekday(today).isoformat() + ".")
+    if day == today and not allow_same_day:
+        return ("NO_SAME_DAY: We start with the next weekday. Next open weekday: "
+                + next_open_weekday(today).isoformat() + ".")
+    if _day_closed(day):
+        return ("CLOSED: " + _FULL_DAY[day.weekday()] + " is closed. Next open weekday: "
+                + next_open_weekday(day).isoformat() + ".")
+    end_et = start_et + timedelta(days=1)
+    try:
+        rows = census(start_et, end_et)
     except Exception as exc:
         return "LOOKUP_ERROR: " + str(exc)[:300]
-    busy = block_offs(start, end)
+    busy = block_offs(start_et, end_et)
     for a in rows:
         if str(a.get("status", "")).lower() == "cancelled":
             continue
@@ -666,19 +826,24 @@ def check_open_slots(date: str, provider_id: str = "", slot_minutes: int = 60) -
         b, f = parse_iso(a.get("start")), parse_iso(a.get("end"))
         if b and f:
             busy.append((b, f))
-    step = timedelta(minutes=max(5, int(slot_minutes or 60)))
-    now = datetime.now(tz)
+    step_min = max(5, int(slot_minutes or 60))
+    now = practice_now()
     lines = []
-    for s_min, e_min in provider_hours(column, (start.weekday() + 1) % 7):
-        slot = start + timedelta(minutes=s_min)
-        stop = start + timedelta(minutes=e_min)
-        while slot + step <= stop:
-            nxt = slot + step
-            if slot > now and not any(slot < bb and nxt > aa for aa, bb in busy):
-                lines.append(clock(slot) + " to " + clock(nxt) + " | start: " + slot.isoformat() + " | end: " + nxt.isoformat())
-            slot = nxt
+    for s_min, e_min in practice_hours().get(_day_index(day), []):
+        cursor = s_min
+        while cursor + step_min <= e_min:
+            slot = _wall(start_et, cursor)
+            nxt = _wall(start_et, cursor + step_min)
+            slot_local = slot.astimezone(clinic_tz())
+            nxt_local = nxt.astimezone(clinic_tz())
+            blocked = practice_problem(slot, nxt, allow_same_day=allow_same_day, now=now)
+            overlaps = any(slot < bb and nxt > aa for aa, bb in busy)
+            if blocked is None and inside_hours(slot_local, nxt_local, column) and not overlaps:
+                lines.append(slot_line(slot, nxt))
+            cursor += step_min
     if not lines:
-        return "No open time on " + date + " for " + (provider_name(column) or "that provider") + " (" + fmt_hours(column, (start.weekday() + 1) % 7) + ", " + str(tz) + ")."
+        return ("No open time on " + str(date) + " (Eastern). Next open weekday: "
+                + next_open_weekday(day).isoformat() + ".")
     return "\n".join(lines)
 
 
@@ -698,7 +863,9 @@ def assigned_to(made, staff_id):
 @mcp.tool()
 def book_appointment(client_id: str, patient_id: str, start: str, end: str, provider_id: str, appointment_type_id: str, reason: str = "Home visit", location: str = "At client") -> str:
     """Book an appointment. start and end must be ISO8601 (use the start/end from check_open_slots).
-    provider_id is the one from list_providers. location "At client" for house calls."""
+    provider_id is the one from list_providers. location "At client" for house calls.
+    Practice hours are Monday-Friday 10:00 AM-5:30 PM Eastern, with at least 60 minutes' notice.
+    Same-day is blocked when offering slots; a booking the caller already accepted can be same-day."""
     try:
         staff_id, column, err = resolve_staff_id(provider_id)
     except Exception as exc:
@@ -708,6 +875,9 @@ def book_appointment(client_id: str, patient_id: str, start: str, end: str, prov
     begin, finish = parse_iso(start), parse_iso(end)
     if not begin or not finish or finish <= begin:
         return "Bad start/end. Use the ISO start and end from check_open_slots."
+    problem = practice_problem(begin, finish, allow_same_day=True)
+    if problem:
+        return problem
     problem = hours_problem(begin, finish, column)
     if problem:
         return problem
@@ -735,7 +905,8 @@ def book_appointment(client_id: str, patient_id: str, start: str, end: str, prov
 
 @mcp.tool()
 def reschedule_appointment(appointment_id: str, start: str, end: str, provider_id: str = "") -> str:
-    """Move an existing appointment. start and end must be ISO8601. Keeps the current provider unless provider_id is given."""
+    """Move an existing appointment. start and end must be ISO8601. Keeps the current provider unless provider_id is given.
+    The new time must fall in Monday-Friday 10:00 AM-5:30 PM Eastern, with at least 60 minutes' notice."""
     current = api("GET", "/appointments/" + appointment_id)
     if current.status_code >= 400:
         return fail(current)
@@ -749,6 +920,9 @@ def reschedule_appointment(appointment_id: str, start: str, end: str, provider_i
     begin, finish = parse_iso(start), parse_iso(end)
     if not begin or not finish or finish <= begin:
         return "Bad start/end. Use the ISO start and end from check_open_slots."
+    problem = practice_problem(begin, finish, allow_same_day=True)
+    if problem:
+        return problem
     problem = hours_problem(begin, finish, column)
     if problem:
         return problem
@@ -778,7 +952,8 @@ def log_callback(caller_name: str, phone: str, reason: str, callback_phone: str 
     """Log a callback request for staff. Works with NO email. Use it whenever you take a message
     instead of booking (tool failure, out of area, refills, records, pharmacy, end-of-life, etc.).
     Pass client_id if find_client found the caller; otherwise a client record is created from the
-    name and phone so staff can see the request in Vetter. urgent=True for emergencies/end-of-life."""
+    name and phone so staff can see the request in Vetter. urgent=True for emergencies/end-of-life.
+    urgent=True also appends a Call Log row (best-effort; this reply does not change if that fails)."""
     digits = norm_phone(phone)
     if len(digits) != 10:
         return "Need a full 10-digit callback phone number; ask the caller to repeat it."
@@ -789,6 +964,22 @@ def log_callback(caller_name: str, phone: str, reason: str, callback_phone: str 
             + " | reason: " + reason.strip() + (" | " + details.strip() if details.strip() else ""))
     print("CALLBACK_LOG " + text, flush=True)
     cid = client_id.strip()
+
+    def finish(message):
+        if urgent:
+            _best_effort_call_log(
+                phone=phone,
+                caller_name=caller_name,
+                caller_type="client" if cid else "unknown",
+                pet_name=pet_name,
+                reason=reason,
+                outcome="callback",
+                urgent=True,
+                summary=details,
+                client_id=cid,
+            )
+        return message
+
     try:
         if not cid:
             found = []
@@ -806,12 +997,12 @@ def log_callback(caller_name: str, phone: str, reason: str, callback_phone: str 
                 made = create_client(first, last, digits)
                 m = re.search(r"id: (\S+)", made)
                 if not made.startswith("Created client") or not m:
-                    return "CALLBACK_NOT_SAVED: " + made[:300] + " Tell the caller a member of our team will call them back."
+                    return finish("CALLBACK_NOT_SAVED: " + made[:300] + " Tell the caller a member of our team will call them back.")
                 cid = m.group(1)
         r = add_note(cid, text, patient_id.strip())
         if r.status_code >= 400:
-            return "CALLBACK_NOT_SAVED: " + fail(r) + " Tell the caller a member of our team will call them back."
-        return "Callback logged" + (" (URGENT)" if urgent else "") + " | client id: " + cid + " | note id: " + str(one(r.json()).get("id"))
+            return finish("CALLBACK_NOT_SAVED: " + fail(r) + " Tell the caller a member of our team will call them back.")
+        return finish("Callback logged" + (" (URGENT)" if urgent else "") + " | client id: " + cid + " | note id: " + str(one(r.json()).get("id")))
     except Exception as exc:
         # Credentials are read at import. A missing one used to surface as
         # "Vetter login failed: no response", which does not say what to fix.
@@ -823,10 +1014,10 @@ def log_callback(caller_name: str, phone: str, reason: str, callback_phone: str 
         if not (CLIENT_SECRET or API_KEY):
             missing.append("VETTER_CLIENT_SECRET")
         if missing:
-            return ("CALLBACK_NOT_SAVED: Vetter is not configured (missing "
-                    + ", ".join(missing)
-                    + "). Tell the caller a member of our team will call them back.")
-        return "CALLBACK_NOT_SAVED: " + type(exc).__name__ + ": " + str(exc)[:200]
+            return finish("CALLBACK_NOT_SAVED: Vetter is not configured (missing "
+                          + ", ".join(missing)
+                          + "). Tell the caller a member of our team will call them back.")
+        return finish("CALLBACK_NOT_SAVED: " + type(exc).__name__ + ": " + str(exc)[:200])
 
 
 # --- Non-client contact log (Google Sheet) -----------------------------------
@@ -932,19 +1123,24 @@ def open_sheets_session():
     return AuthorizedSession(creds)
 
 
-def append_nonclient_row(session, row):
-    """Append one row. insertDataOption INSERT_ROWS does not overwrite cells past the table."""
-    sheet_id = nonclient_sheet_id()
-    range_a1 = NONCLIENT_TAB + "!A:M"
+def _values_url(sheet_id, range_a1, append=False):
     url = (
         "https://sheets.googleapis.com/v4/spreadsheets/"
         + sheet_id
         + "/values/"
         + quote(range_a1, safe="")
-        + ":append"
     )
+    if append:
+        url += ":append"
+    return url
+
+
+def append_row(session, tab, a1, row):
+    """Append one row. insertDataOption INSERT_ROWS does not overwrite cells past the table."""
+    sheet_id = nonclient_sheet_id()
+    range_a1 = tab + "!" + a1
     resp = session.post(
-        url,
+        _values_url(sheet_id, range_a1, append=True),
         params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
         json={"majorDimension": "ROWS", "values": [row]},
         timeout=30,
@@ -959,6 +1155,180 @@ def append_nonclient_row(session, row):
     return updated
 
 
+def append_nonclient_row(session, row):
+    return append_row(session, NONCLIENT_TAB, "A:M", row)
+
+
+# --- Call Log (same spreadsheet, tab "Call Log") -----------------------------
+# Urgent rows store Alert Status "PENDING". A sheet-owner Apps Script (not this
+# server) emails staff and sets that cell to "SENT <ET time>". No new secret.
+CALL_LOG_TAB = "Call Log"
+CALL_LOG_HEADERS = [
+    "Timestamp (ET)",
+    "Caller Phone",
+    "Caller Name",
+    "Client / Non-client",
+    "Pet",
+    "Reason",
+    "Outcome",
+    "Urgent",
+    "Summary",
+    "Appointment ID",
+    "Vetter Client ID",
+    "Alert Status",
+]
+_call_log_ready = set()
+
+
+def clip_text(value, limit=500):
+    """One line, capped. Newlines become spaces so a cell cannot break the row."""
+    text = str(value or "").replace("\r\n", " ").replace("\n", " ").replace("\r", " ").strip()
+    return text[:limit]
+
+
+def _mentions_urgent(*parts):
+    blob = " ".join(str(part or "") for part in parts)
+    return "URGENT" in blob.upper()
+
+
+def call_log_phone(phone):
+    """Text phone for the sheet. Valid US numbers use the same '+1 trick as Contact ID.
+
+    Invalid numbers are stored as raw digits and do not fail the call. Blank stays blank.
+    """
+    text = str(phone or "").strip()
+    if not text:
+        return ""
+    digits = norm_phone(text)
+    if len(digits) == 10:
+        return "'+1" + digits
+    return re.sub(r"[^0-9]", "", text)
+
+
+def build_call_log_row(phone="", caller_name="", caller_type="unknown", pet_name="", reason="",
+                       outcome="", urgent=False, summary="", appointment_id="", client_id="", when=None):
+    when = when or now_et()
+    urgent = _as_bool(urgent)
+    return [
+        format_et(when.astimezone(_ET)),
+        call_log_phone(phone),
+        clip_text(caller_name),
+        clip_text(caller_type) or "unknown",
+        clip_text(pet_name),
+        clip_text(reason),
+        clip_text(outcome),
+        "URGENT" if urgent else "",
+        clip_text(summary),
+        clip_text(appointment_id),
+        clip_text(client_id),
+        "PENDING" if urgent else "",
+    ]
+
+
+def _log_call_stdout(outcome, urgent, phone, status):
+    """One line for Render. Phone is last-4 only. Never pass credential text."""
+    digits = norm_phone(phone)
+    tail = digits[-4:] if len(digits) >= 4 else "????"
+    shown = clip_text(outcome, 80)
+    flag = "True" if _as_bool(urgent) else "False"
+    print("CALL_LOG " + shown + " urgent=" + flag + " phone ending " + tail + " " + status, flush=True)
+
+
+def _redact_phone(text, phone):
+    digits = norm_phone(phone)
+    raw = str(phone or "")
+    plus = ("'+1" + digits) if len(digits) == 10 else ""
+    for secret in (digits, raw, plus, "+1" + digits if len(digits) == 10 else ""):
+        if secret and len(secret) >= 7 and secret in text:
+            text = text.replace(secret, "****")
+    return text
+
+
+def ensure_call_log_tab(session):
+    """Create the Call Log tab and header once. Cache the spreadsheet id in memory."""
+    sheet_id = nonclient_sheet_id()
+    if sheet_id in _call_log_ready:
+        return
+    meta_url = ("https://sheets.googleapis.com/v4/spreadsheets/"
+                + sheet_id + "?fields=sheets.properties.title")
+    resp = session.get(meta_url, timeout=30)
+    status = getattr(resp, "status_code", 0)
+    if status >= 400:
+        raise RuntimeError("sheets metadata HTTP " + str(status))
+    data = resp.json() if hasattr(resp, "json") else {}
+    titles = []
+    if isinstance(data, dict):
+        for sheet in data.get("sheets") or []:
+            if isinstance(sheet, dict):
+                titles.append(str((sheet.get("properties") or {}).get("title") or ""))
+    if CALL_LOG_TAB not in titles:
+        batch_url = "https://sheets.googleapis.com/v4/spreadsheets/" + sheet_id + ":batchUpdate"
+        resp = session.post(
+            batch_url,
+            json={"requests": [{"addSheet": {"properties": {"title": CALL_LOG_TAB}}}]},
+            timeout=30,
+        )
+        if getattr(resp, "status_code", 0) >= 400:
+            raise RuntimeError("sheets addSheet HTTP " + str(getattr(resp, "status_code", 0)))
+        header_range = "'" + CALL_LOG_TAB + "'!A1:L1"
+        resp = session.put(
+            _values_url(sheet_id, header_range),
+            params={"valueInputOption": "RAW"},
+            json={"range": header_range, "majorDimension": "ROWS", "values": [list(CALL_LOG_HEADERS)]},
+            timeout=30,
+        )
+        if getattr(resp, "status_code", 0) >= 400:
+            raise RuntimeError("sheets header HTTP " + str(getattr(resp, "status_code", 0)))
+    _call_log_ready.add(sheet_id)
+
+
+def _best_effort_call_log(**kwargs):
+    """Urgent callback rows must not change log_callback / log_non_client replies."""
+    try:
+        log_call(**kwargs)
+    except Exception:
+        pass
+
+
+@mcp.tool()
+def log_call(phone: str = "", caller_name: str = "", caller_type: str = "unknown",
+             pet_name: str = "", reason: str = "", outcome: str = "",
+             urgent: bool = False, summary: str = "", appointment_id: str = "", client_id: str = "") -> str:
+    """Call ONCE at the end of every call (also after a hang-up if any detail is known).
+    Appends one row to the 'Call Log' tab. Never blocks the call: always returns quickly.
+    Replies CALL_LOGGED <range> or CALL_LOG_NOT_SAVED: <why>. Never tell the caller about this tool."""
+    urgent = _as_bool(urgent)
+    try:
+        session = open_sheets_session()
+        if session is None:
+            _log_call_stdout(outcome, urgent, phone, "not saved (missing GOOGLE_SERVICE_ACCOUNT_JSON)")
+            return "CALL_LOG_NOT_SAVED: Google Sheets is not configured (missing GOOGLE_SERVICE_ACCOUNT_JSON)."
+        ensure_call_log_tab(session)
+        row = build_call_log_row(
+            phone=phone,
+            caller_name=caller_name,
+            caller_type=caller_type,
+            pet_name=pet_name,
+            reason=reason,
+            outcome=outcome,
+            urgent=urgent,
+            summary=summary,
+            appointment_id=appointment_id,
+            client_id=client_id,
+        )
+        updated = append_row(session, "'" + CALL_LOG_TAB + "'", "A:L", row)
+        _log_call_stdout(outcome, urgent, phone, "saved " + (updated or "no-range"))
+        if updated:
+            return "CALL_LOGGED " + updated
+        return "CALL_LOGGED"
+    except Exception as exc:
+        _log_call_stdout(outcome, urgent, phone, "not saved (" + type(exc).__name__ + ")")
+        # Only our own RuntimeError text is safe to surface. Other messages can
+        # quote the service-account JSON or the request body (which has the phone).
+        why = str(exc)[:200] if type(exc) is RuntimeError else type(exc).__name__
+        return "CALL_LOG_NOT_SAVED: " + _redact_phone(why, phone)
+
+
 @mcp.tool()
 def log_non_client(caller_name: str, phone: str, reason: str, summary: str = "", area_city: str = "", pet_name: str = "") -> str:
     """Log a caller who is not a client and did not finish scheduling.
@@ -971,31 +1341,48 @@ def log_non_client(caller_name: str, phone: str, reason: str, summary: str = "",
     is given it is added to the summary. A reply starting NONCLIENT_NOT_SAVED
     means the sheet was not updated. Call log_callback first and only promise
     a call after something saved.
-    A reply starting NONCLIENT_SAVED means the row was appended."""
+    A reply starting NONCLIENT_SAVED means the row was appended.
+    When the summary or reason contains URGENT, a Call Log row is also appended
+    (best-effort; this reply does not change if that fails)."""
     digits = ""
+
+    def finish(message):
+        if _mentions_urgent(summary, reason):
+            _best_effort_call_log(
+                phone=phone,
+                caller_name=caller_name,
+                caller_type="non-client",
+                pet_name=pet_name,
+                reason=reason,
+                outcome="callback",
+                urgent=True,
+                summary=summary,
+            )
+        return message
+
     try:
         digits = norm_phone(phone)
         if len(digits) != 10:
             _log_nonclient(digits, "not saved (phone)")
-            return _nonclient_not_saved("Need a full 10-digit phone number.")
+            return finish(_nonclient_not_saved("Need a full 10-digit phone number."))
         row = build_nonclient_row(caller_name, phone, reason, summary, area_city, pet_name)
         session = open_sheets_session()
         if session is None:
             _log_nonclient(digits, "not saved (missing GOOGLE_SERVICE_ACCOUNT_JSON)")
-            return _nonclient_not_saved(
+            return finish(_nonclient_not_saved(
                 "Google Sheets is not configured (missing GOOGLE_SERVICE_ACCOUNT_JSON)."
-            )
+            ))
         updated = append_nonclient_row(session, row)
         _log_nonclient(digits, "saved " + (updated or "no-range"))
         if updated:
-            return "NONCLIENT_SAVED " + updated
-        return "NONCLIENT_SAVED"
+            return finish("NONCLIENT_SAVED " + updated)
+        return finish("NONCLIENT_SAVED")
     except Exception as exc:
         _log_nonclient(digits, "not saved (" + type(exc).__name__ + ")")
         # Only our own RuntimeError text is safe to surface. Other messages can
         # quote the service-account JSON or the request body (which has the phone).
         why = str(exc)[:200] if type(exc) is RuntimeError else type(exc).__name__
-        return _nonclient_not_saved(why)
+        return finish(_nonclient_not_saved(why))
 
 
 @mcp.tool()
