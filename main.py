@@ -1,6 +1,7 @@
 from mcp.server.fastmcp import FastMCP
-import os, re, time, requests
+import json, os, re, time, requests
 from datetime import datetime, timedelta
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 mcp = FastMCP("vetter-bridge", host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
@@ -826,6 +827,163 @@ def log_callback(caller_name: str, phone: str, reason: str, callback_phone: str 
                     + ", ".join(missing)
                     + "). Tell the caller a member of our team will call them back.")
         return "CALLBACK_NOT_SAVED: " + type(exc).__name__ + ": " + str(exc)[:200]
+
+
+# --- Non-client contact log (Google Sheet) -----------------------------------
+# Callers who are not clients and do not finish scheduling are appended to
+# "Good Karma - Non-Client Contact Log", tab Contacts. Columns I and M
+# ("Contacts in Last 14 Days", "Total Contacts (All Time)") are ARRAYFORMULA
+# cells on the sheet. JSON null (Python None) makes values.append skip them
+# so the formulas keep those cells. An empty string would write a blank and
+# can block the spill. Source Link has no formula, so it is an empty string.
+DEFAULT_NONCLIENT_SHEET_ID = "1PEYTvnGEOWlz2OrJHVhFMksbNbm-d2lFe1S00LYa0fE"
+NONCLIENT_TAB = "Contacts"
+_SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
+_ET = ZoneInfo("America/New_York")
+_NONCLIENT_TELL = "Tell the caller a member of our team will call them back."
+
+
+def _nonclient_not_saved(why):
+    return "NONCLIENT_NOT_SAVED: " + why + " " + _NONCLIENT_TELL
+
+
+def now_et():
+    return datetime.now(_ET)
+
+
+def format_et(dt):
+    """Eastern wall time as YYYY-MM-DD h:mm AM/PM (hour has no leading zero)."""
+    hour = dt.hour % 12 or 12
+    ampm = "AM" if dt.hour < 12 else "PM"
+    return "%04d-%02d-%02d %d:%02d %s" % (dt.year, dt.month, dt.day, hour, dt.minute, ampm)
+
+
+def nonclient_summary(summary, pet_name):
+    text = (summary or "").strip()
+    pet = (pet_name or "").strip()
+    if not pet:
+        return text
+    bit = "pet: " + pet
+    return (text + " | " + bit) if text else bit
+
+
+def nonclient_sheet_id():
+    return (os.environ.get("NONCLIENT_SHEET_ID") or DEFAULT_NONCLIENT_SHEET_ID).strip()
+
+
+def build_nonclient_row(caller_name, phone, reason, summary="", area_city="", pet_name="", when=None):
+    when = when or now_et()
+    return [
+        norm_phone(phone),
+        (caller_name or "").strip(),
+        format_et(when.astimezone(_ET)),
+        "Phone (AI receptionist)",
+        nonclient_summary(summary, pet_name),
+        "",
+        (reason or "").strip(),
+        (area_city or "").strip(),
+        None,
+        "Open",
+        "Team to call back",
+        "AI Receptionist",
+        None,
+    ]
+
+
+def _log_nonclient(digits, outcome):
+    """One short line. Phone is last-4 only. Never pass credential text as outcome."""
+    tail = digits[-4:] if len(digits) >= 4 else "????"
+    print("NONCLIENT_LOG " + outcome + " phone ending " + tail, flush=True)
+
+
+def open_sheets_session():
+    """Authorized Sheets session, or None when GOOGLE_SERVICE_ACCOUNT_JSON is unset.
+
+    Failures raise RuntimeError whose text does not include the credential.
+    """
+    raw = (os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON") or "").strip()
+    if not raw:
+        return None
+    try:
+        info = json.loads(raw)
+    except json.JSONDecodeError:
+        raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON is not valid JSON")
+    if not isinstance(info, dict) or not info.get("client_email") or not info.get("private_key"):
+        raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON is not a service account key")
+    try:
+        from google.oauth2 import service_account
+        from google.auth.transport.requests import AuthorizedSession
+    except ImportError:
+        raise RuntimeError("google-auth is not installed")
+    try:
+        creds = service_account.Credentials.from_service_account_info(info, scopes=[_SHEETS_SCOPE])
+    except Exception:
+        raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON could not be loaded")
+    return AuthorizedSession(creds)
+
+
+def append_nonclient_row(session, row):
+    """Append one row. insertDataOption INSERT_ROWS does not overwrite cells past the table."""
+    sheet_id = nonclient_sheet_id()
+    range_a1 = NONCLIENT_TAB + "!A:M"
+    url = (
+        "https://sheets.googleapis.com/v4/spreadsheets/"
+        + sheet_id
+        + "/values/"
+        + quote(range_a1, safe="")
+        + ":append"
+    )
+    resp = session.post(
+        url,
+        params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
+        json={"majorDimension": "ROWS", "values": [row]},
+        timeout=30,
+    )
+    status = getattr(resp, "status_code", 0)
+    if status >= 400:
+        raise RuntimeError("sheets append HTTP " + str(status))
+    data = resp.json() if hasattr(resp, "json") else {}
+    updated = ""
+    if isinstance(data, dict):
+        updated = str(((data.get("updates") or {}).get("updatedRange")) or "")
+    return updated
+
+
+@mcp.tool()
+def log_non_client(caller_name: str, phone: str, reason: str, summary: str = "", area_city: str = "", pet_name: str = "") -> str:
+    """Log a caller who is not a client and did not finish scheduling.
+    Appends one row to the Good Karma non-client contact sheet (tab Contacts).
+    Use when find_client finds nobody and the call ends without a booking
+    (out of area, question only, hung up mid-schedule, and similar). Do not use
+    it for an existing client; use log_callback for those. phone may be any
+    format and is stored as a 10-digit Contact ID. If pet_name is given it is
+    added to the summary. A reply starting NONCLIENT_NOT_SAVED means the sheet
+    was not updated: still tell the caller a member of our team will call them back.
+    A reply starting NONCLIENT_SAVED means the row was appended."""
+    digits = ""
+    try:
+        digits = norm_phone(phone)
+        if len(digits) != 10:
+            _log_nonclient(digits, "not saved (phone)")
+            return _nonclient_not_saved("Need a full 10-digit phone number.")
+        row = build_nonclient_row(caller_name, phone, reason, summary, area_city, pet_name)
+        session = open_sheets_session()
+        if session is None:
+            _log_nonclient(digits, "not saved (missing GOOGLE_SERVICE_ACCOUNT_JSON)")
+            return _nonclient_not_saved(
+                "Google Sheets is not configured (missing GOOGLE_SERVICE_ACCOUNT_JSON)."
+            )
+        updated = append_nonclient_row(session, row)
+        _log_nonclient(digits, "saved " + (updated or "no-range"))
+        if updated:
+            return "NONCLIENT_SAVED " + updated
+        return "NONCLIENT_SAVED"
+    except Exception as exc:
+        _log_nonclient(digits, "not saved (" + type(exc).__name__ + ")")
+        # Only our own RuntimeError text is safe to surface. Other messages can
+        # quote the service-account JSON or the request body (which has the phone).
+        why = str(exc)[:200] if type(exc) is RuntimeError else type(exc).__name__
+        return _nonclient_not_saved(why)
 
 
 @mcp.tool()
